@@ -26,7 +26,7 @@ v3는 **v1의 기능 명세를 v2의 인프라 위에 되살린다.** v1과 v2�
 
 | # | 요구 | 담당 레이어 | 현재 상태 |
 |---|---|---|---|
-| ① | 쓸 만한 공고 자동 수집 | Layer 1 | ✅ 인디스워크·자소설·잡코리아 수집 + 추출·OCR (docs/superpowers/specs 참고). 청킹(`job_chunks`)은 미착수 |
+| ① | 쓸 만한 공고 자동 수집 | Layer 1 | ✅ 인디스워크·잡코리아 수집 + 추출·OCR (docs/superpowers/specs 참고). 자소설은 차단(403)으로 2026-12-01 수집 중단. 청킹(`job_chunks`)은 미착수 |
 | ② | 나에게 맞는 순서로 추천 | Layer 1 | 🟡 사용자별 매칭 채널에 아직 안 보낸 공고 상위 3개 카드 + 나머지 스레드 + `/dashboard` 전체 점수순 목록(구 점수 표시·재채점 요청). 신규공고 페이지(B3)는 미구현 |
 | ③ | "쓰겠다" 하면 내 기록 기반 초안 작성 | Layer 3 (Draft Agent) | 🟡 설계만 (LangGraph 미구현) |
 | ④ | "제출했다" 하면 일정 저장·리마인드 | Layer 2 | ✅ 웹 [제출 완료]·DM [제출함] 버튼, 마감 D-7/D-2 DM 리마인드(C2) |
@@ -46,7 +46,7 @@ AWS EC2 t2.micro — Docker Compose
 │    scheduler (APScheduler)
 │      월~토 08:00 → run_daily_pipeline: run_crawl_pipeline (crawl_job → extract_job 순차 함수 호출, 워크플로우 체인 —
 │                                  고정 시간에 따로 도는 게 아니라 크롤링이 끝나면 바로 추출로 이어짐)
-│                                  crawl_job:   인디스워크 WordPress API · 자소설 API · 잡코리아 HTTP
+│                                  crawl_job:   인디스워크 WordPress API · 잡코리아 HTTP
 │                                               (조회 기간: 어제·오늘, 월요일은 토·일·월 — 2026-10-26. 일요일만 쉼 — 2026-11-06)
 │                                               (on/off는 _enabled_crawlers() 한 곳)
 │                                  extract_job: pending·failed·needs_ocr를 추출(jd_tasks 등 +
