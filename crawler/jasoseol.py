@@ -1,6 +1,9 @@
 """자소설닷컴(jasoseol.com) 채용공고 크롤러.
 
-Playwright 없이 사이트가 내부에서 쓰는 JSON API를 직접 호출한다 (비공식 API — 스키마가 바뀔 수 있음).
+사이트가 내부에서 쓰는 JSON API를 호출한다 (비공식 API — 스키마가 바뀔 수 있음).
+httpx 직접 호출은 Cloudflare가 403으로 막는다(2026-12-17 확인 — MatchWise DB에 12/7 이후 자소설 수집 0건). 사용자 결정(2026-12-17)으로
+일반 크롬 User-Agent의 브라우저(crawler/browser.py)가 /recruit 화면을 먼저 연 뒤, 같은 페이지 안에서 API를 부른다.
+요청은 하루 1회, 사람이 둘러보는 간격(목록 사이 3~7초, 상세 사이 5~12초 랜덤)으로만 보낸다.
 
   1) GET /api/v1/employment_companies?all=true  지금 열려 있는 공고 전체 (포지션별 채용구분·직무코드 포함)
   2) GET /api/v1/duty-groups                   직무 분류 트리 — IT·인터넷(94)과 그 하위 코드를 구한다
@@ -15,7 +18,9 @@ Playwright 없이 사이트가 내부에서 쓰는 JSON API를 직접 호출한�
 IT 직무를 동시에 만족하는 공고. JD가 이미지면 jd_text는 빈 문자열이고 이미지는 payload에 남는다.
 """
 import logging
+import random
 import time
+from collections.abc import Callable
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
@@ -29,6 +34,7 @@ from crawler.base import (
     extract_image_urls,
     join_career_level,
 )
+from crawler.browser import BrowserClient
 
 logger = logging.getLogger(__name__)
 
@@ -45,11 +51,11 @@ IT_ROOT_DUTY_ID = 94  # 직무 분류 대분류 "IT·인터넷"
 CAREER_LEVELS = {1: "신입", 2: "경력", 3: "인턴", 4: "계약직", 5: "신입/경력", 6: "신입/인턴", 7: "교육"}
 TARGET_DIVISIONS = {1, 3, 5, 6}
 
-_HEADERS = {
-    "User-Agent": "Mozilla/5.0",
-    "Accept": "application/json",
-    "Referer": f"{BASE_URL}/recruit",
-}
+RECRUIT_PAGE_URL = f"{BASE_URL}/recruit"  # 브라우저가 처음 여는 화면 (Cloudflare 확인 통과용)
+_API_HEADERS = {"Accept": "application/json"}
+
+DETAIL_DELAY_SEC = (5.0, 12.0)  # 상세 API 사이 랜덤 대기
+LIST_DELAY_SEC = (3.0, 7.0)  # 직무 분류 → 목록 사이 랜덤 대기
 
 
 def job_url(posting_id: int) -> str:
@@ -79,22 +85,26 @@ class JasoseolCrawler(BaseCrawler):
         lookback_days: int | None = None,
         client: httpx.Client | None = None,
         today: date | None = None,
-        detail_delay_sec: float = 0.3,
-        timeout_sec: float = 20.0,
+        detail_delay_sec: float | tuple[float, float] = DETAIL_DELAY_SEC,
+        list_delay_sec: float | tuple[float, float] = LIST_DELAY_SEC,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         """
         Args:
             lookback_days: 오늘(KST)을 포함해 며칠 전까지 시작한 공고를 볼지. 1이면 어제·오늘.
                 없으면 요일로 정한다(base.default_lookback_days).
-            client: 테스트용 주입. 없으면 자체 생성하고 종료 시 닫는다.
+            client: 테스트용 주입(httpx.Client). 없으면 브라우저 세션(BrowserClient)을 열고 종료 시 닫는다.
             today: 테스트용 기준일(KST). 없으면 현재 KST 날짜.
-            detail_delay_sec: 상세 API 호출 사이 대기 (서버 부담 완화).
+            detail_delay_sec: 상세 API 호출 사이 대기 — (최소, 최대) 랜덤 또는 고정 초. 0이면 쉬지 않음.
+            list_delay_sec: 직무 분류와 목록 요청 사이 대기 — 위와 같은 형식.
+            sleep: 테스트용 주입.
         """
         self._lookback_days = lookback_days
         self._client = client
         self._today = today
         self._detail_delay = detail_delay_sec
-        self._timeout = timeout_sec
+        self._list_delay = list_delay_sec
+        self._sleep = sleep
 
     def fetch_jobs(
         self, limit: int | None = None, known_urls: set[str] | None = None
@@ -102,7 +112,7 @@ class JasoseolCrawler(BaseCrawler):
         self.seen_count = 0
         self.detail_failed_count = 0
         own_client = self._client is None
-        client = self._client or httpx.Client(timeout=self._timeout, headers=_HEADERS)
+        client = self._client or BrowserClient(RECRUIT_PAGE_URL, headers=_API_HEADERS)
         try:
             return self._crawl(client, limit, known_urls or set())
         finally:
@@ -117,6 +127,7 @@ class JasoseolCrawler(BaseCrawler):
         first_day = today - timedelta(days=lookback)
 
         it_duty_ids = self._load_it_duty_ids(client)
+        self._pause(self._list_delay)
         items = self._get_json(client.get, LIST_URL, params={"all": "true"})
         # 기간·직무로 거르기 전 수 — 주말처럼 기간 안 공고가 없는 날도 0이 아니어야 사이트 변화 경고(⚠️)가 맞게 뜬다
         self.seen_count = len(items)
@@ -172,8 +183,7 @@ class JasoseolCrawler(BaseCrawler):
         self, client: httpx.Client, item: dict, matched: list[dict], url: str
     ) -> RawJob | None:
         """상세 API를 호출해 RawJob을 만든다. 실패하면 로그만 남기고 None."""
-        if self._detail_delay:
-            time.sleep(self._detail_delay)
+        self._pause(self._detail_delay)
         try:
             detail = self._get_json(client.get, DETAIL_URL.format(posting_id=item["id"]))
         except (httpx.HTTPError, ValueError):
@@ -206,6 +216,11 @@ class JasoseolCrawler(BaseCrawler):
             hints={"positions": positions},
             image_urls=extract_image_urls(detail.get("content")),
         )
+
+    def _pause(self, delay: float | tuple[float, float]) -> None:
+        seconds = random.uniform(*delay) if isinstance(delay, tuple) else delay
+        if seconds:
+            self._sleep(seconds)
 
     @staticmethod
     def _get_json(request, url: str, **kwargs):

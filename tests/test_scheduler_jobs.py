@@ -71,13 +71,15 @@ def _raw(
     )
 
 
-def test_enabled_crawlers_are_inthiswork_jobkorea():
-    """수집 대상 사이트는 _enabled_crawlers() 한 곳에서 켜고 끈다. 슈퍼루키는 삭제, 자소설은 자동 접속 차단(403)으로 제외."""
+def test_enabled_crawlers_are_inthiswork_jasoseol_jobkorea_wanted():
+    """수집 대상 사이트는 _enabled_crawlers() 한 곳에서 켜고 끈다. 슈퍼루키는 삭제. 자소설은 12/1 제외 → 12/17 브라우저 방식으로 재개."""
     from crawler.inthiswork import InthisworkCrawler
+    from crawler.jasoseol import JasoseolCrawler
     from crawler.jobkorea import JobkoreaCrawler
+    from crawler.wanted import WantedCrawler
     from scheduler.jobs import _enabled_crawlers
 
-    assert _enabled_crawlers() == (InthisworkCrawler, JobkoreaCrawler)
+    assert _enabled_crawlers() == (InthisworkCrawler, JasoseolCrawler, JobkoreaCrawler, WantedCrawler)
 
 
 def test_crawl_job_saves_new_deduplicates(session):

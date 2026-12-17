@@ -18,7 +18,8 @@
 ## 디렉토리
 
 ```
-crawler/    사이트별 크롤러 (BaseCrawler → RawJob. InthisworkCrawler, JasoseolCrawler, JobkoreaCrawler — HTTP만, 브라우저 없음)
+crawler/    사이트별 크롤러 (BaseCrawler → RawJob. InthisworkCrawler·JobkoreaCrawler는 HTTP만. JasoseolCrawler·WantedCrawler는
+            봇 차단 때문에 Playwright 브라우저(browser.py, 일반 크롬 UA·사람 간격)를 쓴다 — 2026-12-17 사용자 결정)
 analysis/   scorer, gemini_client, dart_client
 scheduler/  APScheduler 잡 정의 (jobs.py — 수집 사이트 on/off는 _enabled_crawlers() 한 곳) + 엔트리 (main.py)
 bot/        discord.py — notifications(매칭 채널), assistant(비서 DM), interactions(버튼 핸들러), commands(슬래시 명령어 /매칭채널)

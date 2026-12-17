@@ -29,7 +29,9 @@ from db.orm import (
 )
 from crawler.base import BaseCrawler, RawJob
 from crawler.inthiswork import InthisworkCrawler
+from crawler.jasoseol import JasoseolCrawler
 from crawler.jobkorea import JobkoreaCrawler
+from crawler.wanted import WantedCrawler
 from analysis.dedup import posting_key
 from analysis.direction import UNCLASSIFIED, direction_options, judge_direction
 from analysis.grading import _as_utc
@@ -137,10 +139,11 @@ def _enabled_crawlers() -> tuple[type[BaseCrawler], ...]:
     자소설·잡코리아는 2차 저장(extract_job)이 needs_ocr까지 처리하게 된 뒤(2026-09-30)
     등록했다 — 이전엔 이미지 JD가 방치돼 등록을 보류했었다(설계문서 13-2/13절 참고).
 
-    자소설은 2026-11 하순부터 Cloudflare가 자동 접속을 403으로 막아 제외했다(2026-12-01). 크롤러 코드는 남겨 둔다.
-    사이트의 허용 없이 다시 켜지 않는다.
+    자소설은 2026-11 하순부터 Cloudflare가 자동 접속을 403으로 막아 2026-12-01 제외했다가, 2026-12-17 사용자 결정으로
+    다시 켰다 — 대기업 공고가 자소설에 몰려 있어서. 일반 크롬 User-Agent의 브라우저로 하루 1회·사람 간격으로만 요청한다
+    (crawler/browser.py). 원티드도 같은 날 같은 방식(목록만 브라우저)으로 추가했다.
     """
-    return (InthisworkCrawler, JobkoreaCrawler)
+    return (InthisworkCrawler, JasoseolCrawler, JobkoreaCrawler, WantedCrawler)
 
 
 def _save_raw_posting(session, raw: RawJob) -> None:

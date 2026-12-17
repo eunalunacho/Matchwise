@@ -13,9 +13,13 @@ COPY . .
 CMD ["uv", "run", "python", "-m", "bot.main"]
 
 FROM base AS scheduler
+# 자소설·원티드 목록은 브라우저로 연다 (crawler/browser.py)
+RUN uv run playwright install --with-deps chromium
 COPY . .
 CMD ["uv", "run", "python", "-m", "scheduler.main"]
 
 FROM base AS crawler
+# 자소설·원티드 목록은 브라우저로 연다 (crawler/browser.py)
+RUN uv run playwright install --with-deps chromium
 COPY . .
 CMD ["uv", "run", "python", "-m", "crawler.main"]

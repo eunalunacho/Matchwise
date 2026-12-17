@@ -100,7 +100,7 @@ def _crawl(items, *, details=None, failing_details=(), known_urls=None, limit=No
     fake = FakeJasoseol(items, details, failing_details)
     client = httpx.Client(transport=httpx.MockTransport(fake))
     options = {} if lookback_days is None else {"lookback_days": lookback_days}
-    crawler = JasoseolCrawler(client=client, today=TODAY, detail_delay_sec=0, **options)
+    crawler = JasoseolCrawler(client=client, today=TODAY, detail_delay_sec=0, list_delay_sec=0, **options)
     jobs = crawler.fetch_jobs(limit=limit, known_urls=known_urls)
     return jobs, fake
 
@@ -138,7 +138,7 @@ def test_monday_keeps_postings_started_over_the_weekend():
     ]
     fake = FakeJasoseol(items, None, ())
     crawler = JasoseolCrawler(client=httpx.Client(transport=httpx.MockTransport(fake)), today=date(2026, 9, 28),
-                              detail_delay_sec=0)
+                              detail_delay_sec=0, list_delay_sec=0)
     jobs = crawler.fetch_jobs()
     assert [j.url.rsplit("=", 1)[1] for j in jobs] == ["2", "3", "4"]
 
@@ -313,10 +313,52 @@ def test_counts_seen_and_detail_failed_postings():
     ]
     fake = FakeJasoseol(items, None, {3})
     crawler = JasoseolCrawler(
-        client=httpx.Client(transport=httpx.MockTransport(fake)), today=TODAY, detail_delay_sec=0,
+        client=httpx.Client(transport=httpx.MockTransport(fake)), today=TODAY, detail_delay_sec=0, list_delay_sec=0,
     )
     jobs = crawler.fetch_jobs(known_urls={"https://jasoseol.com/recruit?ec=1"})
 
     assert [j.url for j in jobs] == ["https://jasoseol.com/recruit?ec=2"]
     assert crawler.seen_count == 5
     assert crawler.detail_failed_count == 1
+
+
+# ── 브라우저 세션 · 사람 간격 (2026-12-17) ────────────────────────────────
+
+def test_without_client_opens_browser_session_on_recruit_page(monkeypatch):
+    """httpx 직접 호출은 Cloudflare가 막으므로, 주입된 client가 없으면 /recruit 화면을 여는 브라우저 세션을 쓴다."""
+    import crawler.jasoseol as jasoseol
+
+    fake = FakeJasoseol([_list_item(1, [_emp(11, 1, 94)])])
+    opened = []
+
+    class FakeBrowserClient:
+        def __init__(self, warmup_url, headers=None):
+            opened.append((warmup_url, headers))
+            self._client = httpx.Client(transport=httpx.MockTransport(fake))
+            self.closed = False
+
+        def get(self, url, params=None, **kwargs):
+            return self._client.get(url, params=params)
+
+        def close(self):
+            opened.append("closed")
+
+    monkeypatch.setattr(jasoseol, "BrowserClient", FakeBrowserClient)
+    crawler = JasoseolCrawler(today=TODAY, detail_delay_sec=0, list_delay_sec=0)
+    jobs = crawler.fetch_jobs()
+
+    assert len(jobs) == 1
+    assert opened[0] == ("https://jasoseol.com/recruit", {"Accept": "application/json"})
+    assert opened[-1] == "closed"
+
+
+def test_random_human_pauses_between_requests():
+    fake = FakeJasoseol([_list_item(1, [_emp(11, 1, 94)]), _list_item(2, [_emp(21, 1, 94)])])
+    sleeps = []
+    crawler = JasoseolCrawler(client=httpx.Client(transport=httpx.MockTransport(fake)), today=TODAY,
+                              detail_delay_sec=(5.0, 12.0), list_delay_sec=(3.0, 7.0), sleep=sleeps.append)
+    crawler.fetch_jobs()
+
+    assert len(sleeps) == 3  # 목록 앞 1번 + 상세 2번
+    assert 3.0 <= sleeps[0] <= 7.0
+    assert all(5.0 <= s <= 12.0 for s in sleeps[1:])

@@ -53,7 +53,7 @@ pytest                                       # 테스트
 - [x] 경험 조각 저장 페이지 `/experiences` (Phase B4)
 - [x] 구글 로그인 + Discord 계정 연결 (Phase G 일부)
 - [x] 시스템 설계 v3 확정 — 3-레이어 통합 ([DESIGN.md](DESIGN.md))
-- [x] JD 수집 계약(RawJob) 확정 + 인디스워크(WordPress API)·자소설·잡코리아 크롤러, 수집 등록 ([설계](docs/superpowers/specs/2026-09-24-jd-storage-design.md)). 자소설은 자동 접속 차단(403)으로 2026-12-01 수집 중단. 슈퍼루키는 유의미한 공고가 없어 삭제
+- [x] JD 수집 계약(RawJob) 확정 + 인디스워크(WordPress API)·자소설·잡코리아 크롤러, 수집 등록 ([설계](docs/superpowers/specs/2026-09-24-jd-storage-design.md)). 자소설은 자동 접속 차단(403)으로 2026-12-01 중단 → 2026-12-17 브라우저 방식으로 재개. 원티드 추가(2026-12-17). 슈퍼루키는 유의미한 공고가 없어 삭제
 - [x] **1차 적재 — `raw_postings` 저장 계층** + `jobs.extract_status` 자동 분류(pending/needs_ocr/empty)
 - [x] **2차 저장 — 추출 `extract_job()`** (pending/failed/needs_ocr → jd_tasks 등 + `eligibility`). `run_crawl_pipeline`으로 crawl→extract 체인 실행(고정 시간 아닌 함수 호출 체인)
 - [x] **OCR** — `needs_ocr` 공고를 이미지→텍스트 변환 후 같은 실행에서 추출까지 진행. 기본 Google Cloud Document AI, `OCR_PROVIDER=claude_code`로 Claude Code 헤드리스 전환 가능. 인증은 로컬 ADC — 운영 배포 시 인증 방식 재검토 필요
