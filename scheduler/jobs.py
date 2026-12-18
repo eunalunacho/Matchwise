@@ -25,7 +25,7 @@ from shared.db import get_session
 from shared.config import get_settings
 from bot import ingest_report
 from db.orm import (
-    Application, ApplicationEvent, ApplicationQuestion, GeminiUsage, Job, RawPosting, ResumeDraft, User, JobScore,
+    Application, ApplicationEvent, ApplicationQuestion, EMPLOYMENT_TYPE_MAX_LEN, GeminiUsage, Job, RawPosting, ResumeDraft, User, JobScore,
 )
 from crawler.base import BaseCrawler, RawJob
 from crawler.inthiswork import InthisworkCrawler
@@ -460,6 +460,127 @@ def _retry_window_start(now: datetime) -> datetime:
     return start.astimezone(timezone.utc)
 
 
+def _clip_employment_type(value: str | None) -> str:
+    """고용형태를 jobs.jd_employment_type 컬럼 길이에 맞춘다. 넘으면 자르고 끝에 …을 붙인다.
+
+    프롬프트로 짧게 쓰라고 하지만 LLM이 지키지 않을 수 있다 — 2026-12-17 73자(한도 64)로 저장이 실패했다.
+    """
+    text = str(value or "")
+    if len(text) <= EMPLOYMENT_TYPE_MAX_LEN:
+        return text
+    return text[: EMPLOYMENT_TYPE_MAX_LEN - 1] + "…"
+
+
+def _failure_entry(job: Job, kind: str, error: BaseException | str) -> dict:
+    """추출 완료 알림에 나열할 실패 공고 1건. kind: 저장 실패 | 처리 실패 | 추출 실패 | OCR 실패."""
+    text = ingest_report.error_summary(error) if isinstance(error, BaseException) else str(error)
+    return {"job_id": job.id, "company": job.company, "title": job.title, "kind": kind, "error": text}
+
+
+def _extract_one_job(session, job: Job) -> dict:
+    """공고 1건을 추출해 job 필드를 채운다. commit은 호출자가 한다(공고별 commit).
+
+    Returns:
+        {ok, failed, ocr_failed: 건수, failures: 실패 공고 목록, sleep: Gemini를 호출해 레이트리밋 sleep이 필요한지}.
+        건수는 호출자가 commit에 성공한 뒤에 합산한다 — 저장이 실패한 공고가 성공으로 세어지지 않게.
+    """
+    report = {"ok": 0, "failed": 0, "ocr_failed": 0, "failures": [], "sleep": False}
+
+    raw = session.query(RawPosting).filter_by(source=job.source, url=job.url).first()
+    hints = raw.hints if raw else None
+
+    ocr_url = _ocr_target(raw.image_urls if raw else None)
+    ocr_done = False
+    if job.extract_status == "needs_ocr":
+        if not ocr_url:
+            logger.warning(
+                "[extract] needs_ocr인데 OCR할 이미지가 없음(SVG 제외) job_id=%s — 다음 실행에 재시도",
+                job.id,
+            )
+            report["ocr_failed"] += 1
+            report["failures"].append(_failure_entry(job, "OCR 실패", "OCR할 이미지 없음(SVG 제외)"))
+            return report
+        try:
+            job.jd_text = _ocr_image(ocr_url)
+            session.flush()
+            ocr_done = True
+        except Exception as exc:
+            logger.exception("[extract] OCR 실패 job_id=%s — 다음 실행에 재시도", job.id)
+            report["ocr_failed"] += 1
+            report["failures"].append(_failure_entry(job, "OCR 실패", exc))
+            return report
+
+    try:
+        _record_gemini_call(session)
+        summary = summarize_jd(job.jd_text or "", hints=hints, reference_date=_crawl_date_kst(job))
+        # 텍스트가 한 줄(회사명·접수기한 등)이라도 있으면 pending으로 분류되지만 본문은 이미지인 공고가 있다
+        # (2026-10-14 실제 사례). 요약에 하는 일·자격요건이 모두 비고 이미지가 있으면 OCR로 보완해 다시 요약한다.
+        if (not summary["tasks"] and not summary["qualifications"] and ocr_url
+                and not ocr_done and not _gemini_budget_exhausted(session)):
+            try:
+                ocr_text = _ocr_image(ocr_url)
+            except Exception as exc:
+                logger.exception("[extract] 보완 OCR 실패 job_id=%s — 텍스트 요약 결과로 저장", job.id)
+                report["ocr_failed"] += 1
+                report["failures"].append(_failure_entry(job, "OCR 실패", exc))
+            else:
+                logger.info("[extract] 텍스트 요약이 비어 이미지 OCR로 보완 job_id=%s", job.id)
+                job.jd_text = f"{job.jd_text or ''}\n\n{ocr_text}".strip()
+                time.sleep(_GEMINI_SLEEP_SEC)
+                _record_gemini_call(session)
+                summary = summarize_jd(job.jd_text, hints=hints, reference_date=_crawl_date_kst(job))
+        job.jd_tasks = summary["tasks"]
+        job.jd_stack = summary["stack"]
+        job.jd_employment_type = _clip_employment_type(summary["employment_type"])
+        job.jd_qualifications = summary["qualifications"]
+        job.jd_preferred = summary["preferred"]
+        job.eligibility = summary["eligibility"]
+        job.work_locations = summary["locations"]
+        # 목록에 마감일이 없는 사이트(인디스워크)는 본문·OCR에 적힌 마감일로 채운다. 크롤러 값이 있으면 그대로 둔다.
+        if job.deadline is None and summary.get("deadline") is not None:
+            job.deadline = summary["deadline"]
+        job.extract_status = "ok"
+        report["ok"] += 1
+    except Exception as exc:
+        logger.exception("[extract] 추출 실패 job_id=%s", job.id)
+        job.extract_status = "failed"
+        report["failed"] += 1
+        report["failures"].append(_failure_entry(job, "추출 실패", exc))
+    session.flush()
+    report["sleep"] = True
+    return report
+
+
+def _skip_failed_job(session, identity: dict, original_status: str, exc: Exception, stats: dict) -> None:
+    """공고 1건의 저장·처리가 실패했을 때: 이 공고의 변경만 롤백하고, 즉시 알린 뒤, 다음 공고로 넘어가게 한다.
+
+    이미 commit된 앞선 공고는 그대로다. 원래 상태가 needs_ocr면 그대로 둔다 — 롤백으로 OCR 결과(jd_text)가
+    사라졌으니 failed로 바꾸면 빈 본문으로 재추출된다(needs_ocr는 재시도 기간이 지나면 어차피 failed로 넘어간다).
+    그 외(pending/failed)는 failed로 바꿔 재시도 기간(수집한 날 + 다음 날) 안에서만 다시 시도한다 —
+    pending 그대로면 같은 실패가 매일 영원히 반복된다.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    logger.exception("[extract] 공고 저장 실패 job_id=%s — 이 공고만 건너뜀", identity["job_id"])
+    session.rollback()
+    entry = {
+        **identity,
+        "kind": "저장 실패" if isinstance(exc, SQLAlchemyError) else "처리 실패",
+        "error": ingest_report.error_summary(exc),
+    }
+    stats["failed"] += 1
+    stats["failures"].append(entry)
+    ingest_report.send(ingest_report.format_job_error(entry))
+    if original_status == "needs_ocr":
+        return
+    try:
+        session.query(Job).filter_by(id=identity["job_id"]).update({"extract_status": "failed"})
+        session.commit()
+    except Exception:
+        logger.exception("[extract] 실패 공고 상태 갱신도 실패 job_id=%s — 다음 실행에 재시도", identity["job_id"])
+        session.rollback()
+
+
 def extract_job() -> dict:
     """crawl_job 직후 실행 — pending/failed/needs_ocr 공고를 추출해 jd_* 필드·eligibility·근무지를 채운다.
 
@@ -482,7 +603,7 @@ def extract_job() -> dict:
         Exception: 공고 1건의 처리 실패가 아닌 예기치 않은 오류(DB 등). 롤백 후 다시 올린다.
     """
     logger.info("[extract] 시작")
-    stats = {"ok": 0, "failed": 0, "ocr_failed": 0, "ocr_expired": 0, "remaining": 0}
+    stats = {"ok": 0, "failed": 0, "ocr_failed": 0, "ocr_expired": 0, "remaining": 0, "failures": []}
     session = get_session()
     try:
         window_start = _retry_window_start(datetime.now(timezone.utc))
@@ -492,6 +613,7 @@ def extract_job() -> dict:
         ).update({Job.extract_status: "failed"}, synchronize_session=False)
         if stats["ocr_expired"]:
             logger.info("[extract] 재시도 기간이 지난 needs_ocr %d건 → failed", stats["ocr_expired"])
+        session.commit()  # 공고별 롤백이 이 갱신까지 되돌리지 않게 먼저 확정
 
         targets = session.query(Job).filter(or_(
             Job.extract_status == "pending",
@@ -511,64 +633,23 @@ def extract_job() -> dict:
                 )
                 break
 
-            raw = session.query(RawPosting).filter_by(source=job.source, url=job.url).first()
-            hints = raw.hints if raw else None
-
-            ocr_url = _ocr_target(raw.image_urls if raw else None)
-            ocr_done = False
-            if job.extract_status == "needs_ocr":
-                if not ocr_url:
-                    logger.warning(
-                        "[extract] needs_ocr인데 OCR할 이미지가 없음(SVG 제외) job_id=%s — 다음 실행에 재시도",
-                        job.id,
-                    )
-                    stats["ocr_failed"] += 1
-                    continue
-                try:
-                    job.jd_text = _ocr_image(ocr_url)
-                    session.flush()
-                    ocr_done = True
-                except Exception:
-                    logger.exception("[extract] OCR 실패 job_id=%s — 다음 실행에 재시도", job.id)
-                    stats["ocr_failed"] += 1
-                    continue
-
+            # 롤백·commit 뒤엔 객체가 만료되므로 실패 보고에 쓸 값을 미리 적어 둔다.
+            identity = {"job_id": job.id, "company": job.company, "title": job.title}
+            original_status = job.extract_status
             try:
-                _record_gemini_call(session)
-                summary = summarize_jd(job.jd_text or "", hints=hints, reference_date=_crawl_date_kst(job))
-                # 텍스트가 한 줄(회사명·접수기한 등)이라도 있으면 pending으로 분류되지만 본문은 이미지인 공고가 있다
-                # (2026-10-14 실제 사례). 요약에 하는 일·자격요건이 모두 비고 이미지가 있으면 OCR로 보완해 다시 요약한다.
-                if (not summary["tasks"] and not summary["qualifications"] and ocr_url
-                        and not ocr_done and not _gemini_budget_exhausted(session)):
-                    try:
-                        ocr_text = _ocr_image(ocr_url)
-                    except Exception:
-                        logger.exception("[extract] 보완 OCR 실패 job_id=%s — 텍스트 요약 결과로 저장", job.id)
-                        stats["ocr_failed"] += 1
-                    else:
-                        logger.info("[extract] 텍스트 요약이 비어 이미지 OCR로 보완 job_id=%s", job.id)
-                        job.jd_text = f"{job.jd_text or ''}\n\n{ocr_text}".strip()
-                        time.sleep(_GEMINI_SLEEP_SEC)
-                        _record_gemini_call(session)
-                        summary = summarize_jd(job.jd_text, hints=hints, reference_date=_crawl_date_kst(job))
-                job.jd_tasks = summary["tasks"]
-                job.jd_stack = summary["stack"]
-                job.jd_employment_type = summary["employment_type"]
-                job.jd_qualifications = summary["qualifications"]
-                job.jd_preferred = summary["preferred"]
-                job.eligibility = summary["eligibility"]
-                job.work_locations = summary["locations"]
-                # 목록에 마감일이 없는 사이트(인디스워크)는 본문·OCR에 적힌 마감일로 채운다. 크롤러 값이 있으면 그대로 둔다.
-                if job.deadline is None and summary.get("deadline") is not None:
-                    job.deadline = summary["deadline"]
-                job.extract_status = "ok"
-                stats["ok"] += 1
-            except Exception:
-                logger.exception("[extract] 추출 실패 job_id=%s", job.id)
-                job.extract_status = "failed"
-                stats["failed"] += 1
-            session.flush()
-            time.sleep(_GEMINI_SLEEP_SEC)
+                report = _extract_one_job(session, job)
+                session.commit()  # 공고별 commit — 뒤 공고가 실패해도 이 공고의 결과는 남는다
+            except Exception as exc:
+                _skip_failed_job(session, identity, original_status, exc, stats)
+                continue
+
+            for key in ("ok", "failed", "ocr_failed"):
+                stats[key] += report[key]
+            stats["failures"].extend(report["failures"])
+            for entry in report["failures"]:  # 추출·OCR 실패도 저장 실패처럼 그 즉시 알린다
+                ingest_report.send(ingest_report.format_job_error(entry))
+            if report["sleep"]:
+                time.sleep(_GEMINI_SLEEP_SEC)
 
         session.commit()
         logger.info(

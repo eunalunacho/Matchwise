@@ -102,3 +102,48 @@ def test_send_never_raises_on_http_failure():
     with patch("bot.ingest_report.get_settings", return_value=_settings("https://discord.test/hook")), \
          patch("bot.ingest_report.httpx.post", side_effect=httpx.ConnectError("down")):
         ingest_report.send("안녕")  # 예외 없이 완료
+
+
+# ── 실패 공고 요약 / 공고별 즉시 알림 (2026-12-17) ─────────────────────────────
+
+def _failure(job_id, kind, error="boom", company="Acme", title="Backend"):
+    return {"job_id": job_id, "company": company, "title": title, "kind": kind, "error": error}
+
+
+def test_format_extract_result_lists_failed_jobs_once_more():
+    stats = {"ok": 9, "failed": 2, "ocr_failed": 0, "ocr_expired": 0, "remaining": 0, "failures": [
+        _failure(1884, "저장 실패", "DataError: value too long for type character varying(64)",
+                 company="유진투자선물", title="IT부문 신입/경력 채용"),
+        _failure(1890, "추출 실패", "RuntimeError: Gemini 오류"),
+    ]}
+    text = ingest_report.format_extract_result(stats)
+    assert "⚠️ 실패 공고 2건" in text
+    assert "[저장 실패] #1884 유진투자선물 — IT부문 신입/경력 채용 · DataError: value too long" in text
+    assert "[추출 실패] #1890 Acme — Backend · RuntimeError: Gemini 오류" in text
+
+
+def test_format_extract_result_without_failures_is_unchanged():
+    base = {"ok": 11, "failed": 0, "ocr_failed": 0, "ocr_expired": 0, "remaining": 0, "failures": []}
+    assert "실패 공고" not in ingest_report.format_extract_result(base)
+
+
+def test_format_extract_result_caps_listed_failures_and_discord_length():
+    stats = {"ok": 0, "failed": 40, "ocr_failed": 0, "ocr_expired": 0, "remaining": 0,
+             "failures": [_failure(i, "추출 실패", "x" * 500, title="t" * 300) for i in range(40)]}
+    text = ingest_report.format_extract_result(stats)
+    assert "외 30건" in text  # 10건만 나열
+    assert len(text) <= 2000
+
+
+def test_format_job_error_shows_kind_job_and_error_line():
+    failure = _failure(1884, "OCR 실패", "RemoteProtocolError: Server disconnected", company="유진투자선물", title="IT부문")
+    text = ingest_report.format_job_error(failure)
+    assert text == (
+        "❌ 공고 OCR 실패 — #1884 유진투자선물 | IT부문\n"
+        "RemoteProtocolError: Server disconnected\n다음 공고로 계속 진행합니다"
+    )
+
+
+def test_error_summary_keeps_first_line_only():
+    exc = RuntimeError("value too long\n[SQL: UPDATE jobs SET ...]\n[parameters: {...}]")
+    assert ingest_report.error_summary(exc) == "RuntimeError: value too long"

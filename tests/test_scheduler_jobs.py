@@ -346,7 +346,9 @@ def test_extract_job_returns_counts_for_report(session):
          patch("scheduler.jobs.time.sleep"):
         stats = extract_job()
 
+    failures = stats.pop("failures")
     assert stats == {"ok": 1, "failed": 1, "ocr_failed": 1, "ocr_expired": 0, "remaining": 0}
+    assert sorted(f["kind"] for f in failures) == ["OCR 실패", "추출 실패"]  # 건수와 같은 사건이 실패 목록에도 오른다
 
 
 def test_extract_job_reports_targets_left_by_daily_budget(session):
@@ -2021,3 +2023,135 @@ def test_extract_job_passes_crawl_date_in_kst_as_deadline_reference(session):
         extract_job()
 
     assert mock_sum.call_args.kwargs["reference_date"] == date(2026, 12, 23)  # UTC 12/22 23:30 = KST 12/23
+
+
+# ── extract_job: 공고별 commit — 한 건의 저장 실패가 나머지를 막지 않는다 (2026-12-17 사고) ──────────
+#
+# 2026-12-17: 고용형태 73자가 varchar(64)를 넘어 flush가 터졌고, commit이 루프 끝에 한 번뿐이라
+# 앞에서 처리한 공고까지 통째로 롤백됐다(36건 전부 pending). 공고마다 commit하고, 실패한 공고만 건너뛴다.
+
+def _summary(stack=None, employment_type="정규직"):
+    return {**_EMPTY_SUMMARY, "tasks": ["업무"], "stack": stack or [], "employment_type": employment_type}
+
+
+@pytest.fixture
+def fail_save_when_stack_is_boom():
+    """Job 저장(UPDATE) 시 jd_stack == ["BOOM"]이면 DB가 길이 초과로 거부한 것처럼 DataError를 낸다."""
+    from sqlalchemy import event
+    from sqlalchemy.exc import DataError
+
+    def _boom(mapper, connection, target):
+        if target.jd_stack == ["BOOM"]:
+            raise DataError("UPDATE jobs", {}, Exception("value too long for type character varying(64)"))
+
+    event.listen(Job, "before_update", _boom)
+    yield
+    event.remove(Job, "before_update", _boom)
+
+
+def _add_pending(session, n, status="pending", jd_text="본문"):
+    session.add_all([
+        Job(source="a", url=f"https://a.com/{i}", title=f"t{i}", company=f"c{i}", jd_text=jd_text, extract_status=status)
+        for i in range(1, n + 1)
+    ])
+    session.commit()
+
+
+def test_extract_job_save_failure_skips_only_that_job_and_keeps_the_others(session, fail_save_when_stack_is_boom):
+    _add_pending(session, 3)
+    summaries = [_summary(), _summary(stack=["BOOM"]), _summary()]
+
+    with patch("scheduler.jobs.get_session", return_value=session), \
+         patch("scheduler.jobs.summarize_jd", side_effect=summaries), \
+         patch("scheduler.jobs.ingest_report.send"), \
+         patch("scheduler.jobs.time.sleep"):
+        stats = extract_job()  # 예외 없이 끝까지 간다
+
+    by_url = {j.url: j for j in session.query(Job).all()}
+    assert by_url["https://a.com/1"].extract_status == "ok"      # 실패 앞의 공고도 저장돼 있다
+    assert by_url["https://a.com/2"].extract_status == "failed"  # pending이던 실패 공고는 failed(재시도 기간 안에서만 재시도)
+    assert by_url["https://a.com/3"].extract_status == "ok"      # 실패 뒤의 공고도 이어서 처리
+    assert (stats["ok"], stats["failed"]) == (2, 1)
+
+
+def test_extract_job_save_failure_sends_alert_right_away_and_accumulates_failures(session, fail_save_when_stack_is_boom):
+    _add_pending(session, 3)
+    summaries = [_summary(), _summary(stack=["BOOM"]), _summary()]
+
+    with patch("scheduler.jobs.get_session", return_value=session), \
+         patch("scheduler.jobs.summarize_jd", side_effect=summaries), \
+         patch("scheduler.jobs.ingest_report.send") as send, \
+         patch("scheduler.jobs.time.sleep"):
+        stats = extract_job()
+
+    # 실패 직후 즉시 알림 1건 — 공고 식별 정보와 에러 첫 줄만(SQL·파라미터 덤프는 싣지 않는다)
+    assert send.call_count == 1
+    text = send.call_args.args[0]
+    failed = session.query(Job).filter_by(url="https://a.com/2").first()
+    assert text.startswith("❌")
+    assert f"#{failed.id}" in text and "c2" in text
+    assert "DataError" in text and "UPDATE jobs" not in text
+    # 끝난 뒤 요약용으로 누적
+    assert [(f["job_id"], f["kind"]) for f in stats["failures"]] == [(failed.id, "저장 실패")]
+    assert stats["failures"][0]["company"] == "c2"
+
+
+def test_extract_job_save_failure_of_needs_ocr_job_stays_needs_ocr(session, fail_save_when_stack_is_boom):
+    """needs_ocr는 저장에 실패하면 OCR 결과(jd_text)가 롤백돼 사라진다 — failed로 바꾸면 빈 본문으로 재추출되므로 needs_ocr 유지."""
+    _add_pending(session, 1, status="needs_ocr", jd_text="")
+    session.add(RawPosting(source="a", url="https://a.com/1", jd_text="", image_urls=["https://img/1.png"]))
+    session.commit()
+
+    with patch("scheduler.jobs.get_session", return_value=session), \
+         patch("scheduler.jobs._ocr_image", return_value="OCR 텍스트"), \
+         patch("scheduler.jobs.summarize_jd", return_value=_summary(stack=["BOOM"])), \
+         patch("scheduler.jobs.ingest_report.send"), \
+         patch("scheduler.jobs.time.sleep"):
+        stats = extract_job()
+
+    job = session.query(Job).first()
+    assert job.extract_status == "needs_ocr"
+    assert job.jd_text == ""
+    assert stats["failures"][0]["kind"] == "저장 실패"
+
+
+def test_extract_job_alerts_extraction_and_ocr_failures_right_away_too(session):
+    """LLM 추출 실패·OCR 실패도 저장 실패처럼 실패 즉시 알리고, 끝난 뒤 요약용으로도 누적한다."""
+    session.add_all([
+        Job(source="a", url="https://a.com/1", title="t1", company="c1", jd_text="본문", extract_status="pending"),
+        Job(source="a", url="https://a.com/2", title="t2", company="c2", jd_text="", extract_status="needs_ocr"),
+    ])
+    session.add(RawPosting(source="a", url="https://a.com/2", jd_text="", image_urls=["https://img/2.png"]))
+    session.commit()
+
+    with patch("scheduler.jobs.get_session", return_value=session), \
+         patch("scheduler.jobs.summarize_jd", side_effect=RuntimeError("Gemini 오류")), \
+         patch("scheduler.jobs._ocr_image", side_effect=RuntimeError("Server disconnected")), \
+         patch("scheduler.jobs.ingest_report.send") as send, \
+         patch("scheduler.jobs.time.sleep"):
+        stats = extract_job()
+
+    texts = [call.args[0] for call in send.call_args_list]
+    assert len(texts) == 2
+    assert any(t.startswith("❌ 공고 추출 실패 — #") and "c1" in t and "Gemini 오류" in t for t in texts)
+    assert any(t.startswith("❌ 공고 OCR 실패 — #") and "c2" in t and "Server disconnected" in t for t in texts)
+    assert sorted((f["company"], f["kind"]) for f in stats["failures"]) == [("c1", "추출 실패"), ("c2", "OCR 실패")]
+    assert "Server disconnected" in next(f["error"] for f in stats["failures"] if f["kind"] == "OCR 실패")
+
+
+def test_extract_job_clips_employment_type_to_the_column_limit(session):
+    """고용형태가 컬럼 한도(64자)를 넘으면 잘라서 저장한다 — 길이 초과 자체로는 실패 공고를 만들지 않는다."""
+    _add_pending(session, 1)
+    long_value = "경력 - 계약직 1년 > 평가 후 정규직 채용 / 신입 - 인턴 3개월 > 평가 후 계약직 채용 (9개월) > 평가 후 정규직 채용"
+    assert len(long_value) > 64
+
+    with patch("scheduler.jobs.get_session", return_value=session), \
+         patch("scheduler.jobs.summarize_jd", return_value=_summary(employment_type=long_value)), \
+         patch("scheduler.jobs.time.sleep"):
+        stats = extract_job()
+
+    job = session.query(Job).first()
+    assert job.extract_status == "ok"
+    assert len(job.jd_employment_type) <= 64
+    assert job.jd_employment_type.startswith("경력 - 계약직 1년")
+    assert stats["failures"] == []

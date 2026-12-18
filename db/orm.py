@@ -64,6 +64,10 @@ class User(Base):
     experiences = relationship("Experience", back_populates="user")
 
 
+# jobs.jd_employment_type 컬럼 길이 — 추출 결과가 이보다 길면 저장 전에 자른다(scheduler/jobs.py::_clip_employment_type).
+EMPLOYMENT_TYPE_MAX_LEN = 64
+
+
 class RawPosting(Base):
     """크롤러가 넘긴 RawJob을 해석 없이 그대로 보존하는 원본 창고.
 
@@ -102,7 +106,7 @@ class Job(Base):
     # 아래 5개는 추출 배치(extract_job)가 jd_text에서 공고당 1회 추출해 채운다.
     jd_tasks = Column(JSON)  # list[str]
     jd_stack = Column(JSON)  # list[str]
-    jd_employment_type = Column(String(64))
+    jd_employment_type = Column(String(EMPLOYMENT_TYPE_MAX_LEN))
     jd_qualifications = Column(JSON)  # list[str]
     jd_preferred = Column(JSON)  # list[str]
     # eligibility: {"new_grad_ok": bool|None, "min_years": int|None, "evidence": str}
